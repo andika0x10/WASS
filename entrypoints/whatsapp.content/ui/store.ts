@@ -380,6 +380,6 @@ export class EditorStore {
       this.lastBuiltSticker = null;
     }
 
-    this.emit('timeline', 'audio', 'footer');
+    this.emit('timeline', 'footer');
   }
 }

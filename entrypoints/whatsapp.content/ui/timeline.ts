@@ -359,22 +359,26 @@ export class TimelineView {
       };
 
       const target = e.currentTarget as HTMLElement;
-      target.setPointerCapture(e.pointerId);
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
 
       const onMove = (ev: PointerEvent) => this.handleTrimPointerMove(ev);
       const onUp = () => {
-        target.removeEventListener('pointermove', onMove);
-        target.removeEventListener('pointerup', onUp);
-        target.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
         if (this.drag) {
           this.store.pushHistory(this.drag.snap);
           this.drag = null;
         }
       };
 
-      target.addEventListener('pointermove', onMove);
-      target.addEventListener('pointerup', onUp);
-      target.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     };
 
     leftHandle.addEventListener('pointerdown', (e) => startDrag('left', e));
