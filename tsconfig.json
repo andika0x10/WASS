@@ -1,0 +1,4 @@
+{
+  "extends": "./.wxt/tsconfig.json",
+  "exclude": ["whatsapp-web.js", ".output"]
+}
