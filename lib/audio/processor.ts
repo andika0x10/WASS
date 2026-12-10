@@ -1,4 +1,8 @@
-import { muxOggOpus, type OpusPacket } from './ogg-mux';
+import {
+  extractOpusHeadPreSkip,
+  muxOggOpus,
+  type OpusPacket,
+} from './ogg-mux';
 
 export interface DecodedAudioInfo {
   buffer: AudioBuffer;
@@ -107,13 +111,26 @@ async function encodeOpusWithWebCodecs(
   try {
     const packets: OpusPacket[] = [];
     let encodeError: Error | null = null;
+    let detectedPreSkip: number | undefined;
 
     const encoder = new AudioEncoderCtor({
-      output: (chunk: {
-        byteLength: number;
-        copyTo: (dst: Uint8Array) => void;
-        duration?: number;
-      }) => {
+      output: (
+        chunk: {
+          byteLength: number;
+          copyTo: (dst: Uint8Array) => void;
+          duration?: number;
+        },
+        metadata?: {
+          decoderConfig?: {
+            description?: BufferSource;
+          };
+        },
+      ) => {
+        if (detectedPreSkip === undefined) {
+          detectedPreSkip = extractOpusHeadPreSkip(
+            metadata?.decoderConfig?.description,
+          );
+        }
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
         const samples = chunk.duration
@@ -159,7 +176,12 @@ async function encodeOpusWithWebCodecs(
     encoder.close();
 
     if (encodeError || packets.length === 0) return null;
-    return muxOggOpus(packets, { channels: 1, inputSampleRate: 48000 });
+    return muxOggOpus(packets, {
+      channels: 1,
+      inputSampleRate: 48000,
+      preSkip: detectedPreSkip,
+      totalInputSamples: pcm48k.length,
+    });
   } catch {
     return null;
   }
@@ -197,6 +219,26 @@ function encodeWavFallback(pcm: Float32Array, sampleRate = 48000): Blob {
   return new Blob([buf], { type: 'audio/wav' });
 }
 
+async function isOggOpusBlob(blob: Blob): Promise<boolean> {
+  try {
+    const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+    if (head.length < 36) return false;
+    // Check OggS magic at offset 0
+    if (
+      head[0] !== 0x4f ||
+      head[1] !== 0x67 ||
+      head[2] !== 0x67 ||
+      head[3] !== 0x53
+    ) {
+      return false;
+    }
+    const text = new TextDecoder('latin1').decode(head);
+    return text.includes('OpusHead');
+  } catch {
+    return false;
+  }
+}
+
 export async function prepareStickerAudio(
   decoded: DecodedAudioInfo,
   startSec: number,
@@ -205,10 +247,11 @@ export async function prepareStickerAudio(
   const isUntrimmed =
     startSec <= 0.05 && Math.abs(endSec - decoded.durationSec) <= 0.1;
 
-  // If already ogg/opus and untrimmed, send directly without re-encoding
+  // Only pass through untrimmed OGG directly if it is genuinely Ogg/Opus (not Vorbis)
   if (
     isUntrimmed &&
-    decoded.originalMimetype.toLowerCase().includes('audio/ogg')
+    decoded.originalMimetype.toLowerCase().includes('audio/ogg') &&
+    (await isOggOpusBlob(decoded.originalBlob))
   ) {
     return {
       blob: decoded.originalBlob,

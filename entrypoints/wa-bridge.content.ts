@@ -172,6 +172,17 @@ async function uploadStickerBlob(stickerBlob: Blob): Promise<Record<string, any>
   };
 }
 
+function extFromAudioMimetype(mimetype: string): string {
+  const lower = mimetype.toLowerCase();
+  if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
+  if (lower.includes('wav')) return 'wav';
+  if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) {
+    return 'm4a';
+  }
+  if (lower.includes('webm')) return 'webm';
+  return 'mp3';
+}
+
 async function uploadAudioBlob(
   audioBlob: Blob,
   mimetype: string,
@@ -196,7 +207,7 @@ async function uploadAudioBlob(
     throw new Error('Modul upload audio WhatsApp tidak tersedia.');
   }
 
-  const ext = mimetype.includes('ogg') ? 'ogg' : 'mp3';
+  const ext = extFromAudioMimetype(mimetype);
   const file = new File([audioBlob], `sticker_audio.${ext}`, {
     type: mimetype,
   });
@@ -255,7 +266,8 @@ async function uploadAudioBlob(
 
   return {
     directPath: entry.directPath,
-    deprecatedMms3Url: entry.deprecatedMms3Url || entry.mmsUrl,
+    deprecatedMms3Url:
+      entry.deprecatedMms3Url || entry.clientUrl || entry.mmsUrl,
     mediaKey: entry.mediaKey,
     mediaKeyTimestamp: entry.mediaKeyTimestamp,
     filehash: mediaObject.filehash,
@@ -339,7 +351,10 @@ async function sendSoundSticker(
       encFilehash: audioMedia.encFilehash,
       size: audioMedia.size,
       mimetype: params.audioMimetype,
-      duration: params.audioDuration,
+      duration:
+        params.audioDuration !== undefined
+          ? Math.max(1, Math.round(params.audioDuration))
+          : undefined,
     },
   };
 

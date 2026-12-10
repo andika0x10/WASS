@@ -122,18 +122,46 @@ export interface OpusPacket {
   samples48k: number; // typically 960 for 20ms
 }
 
+/**
+ * Extract preSkip from a WebCodecs OpusHead AudioDecoderConfig.description if present.
+ */
+export function extractOpusHeadPreSkip(description: BufferSource | undefined): number | undefined {
+  if (!description) return undefined;
+  const bytes =
+    description instanceof ArrayBuffer
+      ? new Uint8Array(description)
+      : new Uint8Array(description.buffer, description.byteOffset, description.byteLength);
+  if (bytes.length < 19) return undefined;
+  // Check 'OpusHead' signature
+  if (
+    bytes[0] !== 0x4f ||
+    bytes[1] !== 0x70 ||
+    bytes[2] !== 0x75 ||
+    bytes[3] !== 0x73 ||
+    bytes[4] !== 0x48 ||
+    bytes[5] !== 0x65 ||
+    bytes[6] !== 0x61 ||
+    bytes[7] !== 0x64
+  ) {
+    return undefined;
+  }
+  return (bytes[10]! | (bytes[11]! << 8)) >>> 0;
+}
+
 export function muxOggOpus(
   packets: OpusPacket[],
   options: {
     channels?: number;
     inputSampleRate?: number;
     preSkip?: number;
+    totalInputSamples?: number;
     serial?: number;
   } = {},
 ): Uint8Array {
   const channels = options.channels ?? 1;
   const inputSampleRate = options.inputSampleRate ?? 48000;
-  const preSkip = options.preSkip ?? 3840;
+  // Standard Opus 48 kHz encoder lookahead is 312 samples (6.5 ms)
+  const preSkip = options.preSkip ?? 312;
   const serial = options.serial ?? 0x57415353;
 
   const pages: Uint8Array[] = [];
@@ -149,16 +177,26 @@ export function muxOggOpus(
   // Comment header page: OpusTags
   pages.push(buildOggPage(0x00, 0, serial, pageSeq++, [buildOpusTags()]));
 
-  // Group packets into pages (up to 40 packets or ~160 segments per page)
-  let granule = preSkip;
+  // RFC 7845 Section 4: granule position counts total decoded 48 kHz samples
+  // from the beginning of the stream starting at 0 (including preSkip samples).
+  let granule = 0;
+  let prevPageGranule = 0;
   let batch: Uint8Array[] = [];
   let batchSegments = 0;
 
   const flushBatch = (isLast: boolean) => {
     if (batch.length === 0) return;
+    let pageGranule = granule;
+    if (isLast && options.totalInputSamples !== undefined) {
+      const targetEnd = preSkip + options.totalInputSamples;
+      if (targetEnd > prevPageGranule && targetEnd <= granule) {
+        pageGranule = targetEnd;
+      }
+    }
     pages.push(
-      buildOggPage(isLast ? 0x04 : 0x00, granule, serial, pageSeq++, batch),
+      buildOggPage(isLast ? 0x04 : 0x00, pageGranule, serial, pageSeq++, batch),
     );
+    prevPageGranule = pageGranule;
     batch = [];
     batchSegments = 0;
   };

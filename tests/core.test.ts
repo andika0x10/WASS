@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { muxOggOpus, oggCrc32 } from '../lib/audio/ogg-mux';
+import {
+  extractOpusHeadPreSkip,
+  muxOggOpus,
+  oggCrc32,
+} from '../lib/audio/ogg-mux';
 import {
   DEFAULT_TRANSFORM,
   clampCropBox,
@@ -147,6 +151,62 @@ describe('lib/audio/ogg-mux.ts', () => {
     const copy = new Uint8Array(page0);
     copy[22] = copy[23] = copy[24] = copy[25] = 0;
     expect(oggCrc32(copy)).toBe(storedCrc);
+
+    // Parse all Ogg pages and verify RFC 7845 granule position starts at 0 (not preSkip)
+    const pageGranules: number[] = [];
+    let off = 0;
+    while (off + 27 <= ogg.length) {
+      expect(decoder.decode(ogg.subarray(off, off + 4))).toBe('OggS');
+      const granLow =
+        (ogg[off + 6]! |
+          (ogg[off + 7]! << 8) |
+          (ogg[off + 8]! << 16) |
+          (ogg[off + 9]! << 24)) >>>
+        0;
+      pageGranules.push(granLow);
+      const segCount = ogg[off + 26]!;
+      let payloadLen = 0;
+      for (let i = 0; i < segCount; i++) payloadLen += ogg[off + 27 + i]!;
+      off += 27 + segCount + payloadLen;
+    }
+    expect(pageGranules).toEqual([0, 0, 1920]);
+  });
+
+  it('extracts preSkip from WebCodecs OpusHead and trims EOS granule to totalInputSamples', () => {
+    const opusHead = new Uint8Array(19);
+    opusHead.set(new TextEncoder().encode('OpusHead'), 0);
+    opusHead[8] = 1;
+    opusHead[9] = 1;
+    opusHead[10] = 0x38; // 312 LE
+    opusHead[11] = 0x01;
+    expect(extractOpusHeadPreSkip(opusHead)).toBe(312);
+    expect(extractOpusHeadPreSkip(new Uint8Array([1, 2, 3]))).toBeUndefined();
+
+    const fakePacket = new Uint8Array([0xf8, 0xff, 0xfe, 0x01]);
+    const ogg = muxOggOpus(
+      [
+        { data: fakePacket, samples48k: 960 },
+        { data: fakePacket, samples48k: 960 },
+      ],
+      { preSkip: 312, totalInputSamples: 1400 },
+    );
+
+    // Find last page granule -> should equal preSkip + totalInputSamples = 1712
+    let off = 0;
+    let lastGranule = 0;
+    while (off + 27 <= ogg.length) {
+      lastGranule =
+        (ogg[off + 6]! |
+          (ogg[off + 7]! << 8) |
+          (ogg[off + 8]! << 16) |
+          (ogg[off + 9]! << 24)) >>>
+        0;
+      const segCount = ogg[off + 26]!;
+      let payloadLen = 0;
+      for (let i = 0; i < segCount; i++) payloadLen += ogg[off + 27 + i]!;
+      off += 27 + segCount + payloadLen;
+    }
+    expect(lastGranule).toBe(1712);
   });
 });
 

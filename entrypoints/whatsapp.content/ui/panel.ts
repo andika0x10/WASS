@@ -834,7 +834,7 @@ export class SoundStickerDrawer {
       stickerBlob,
       audioBlob: encodedAudio.blob,
       audioMimetype: encodedAudio.mimetype,
-      audioDuration: Math.round(encodedAudio.durationSec),
+      audioDuration: Math.max(1, Math.round(encodedAudio.durationSec)),
     };
   }
 
