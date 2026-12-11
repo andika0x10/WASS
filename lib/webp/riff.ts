@@ -18,6 +18,7 @@ export interface AnimatedWebpFrame {
 const FLAG_ANIM = 0x02;
 const FLAG_EXIF = 0x08;
 const FLAG_ALPHA = 0x10;
+const MAX_U24 = 0xffffff;
 
 function readFourCC(bytes: Uint8Array, offset: number): string {
   return String.fromCharCode(
@@ -52,9 +53,20 @@ function writeU32LE(target: Uint8Array, offset: number, value: number): void {
 }
 
 function writeU24LE(target: Uint8Array, offset: number, value: number): void {
-  target[offset] = value & 0xff;
-  target[offset + 1] = (value >>> 8) & 0xff;
-  target[offset + 2] = (value >>> 16) & 0xff;
+  const clamped = Math.min(MAX_U24, Math.max(0, value | 0));
+  target[offset] = clamped & 0xff;
+  target[offset + 1] = (clamped >>> 8) & 0xff;
+  target[offset + 2] = (clamped >>> 16) & 0xff;
+}
+
+function hasStickerMetadata(meta?: StickerMetadata): meta is StickerMetadata {
+  return Boolean(
+    meta &&
+      (meta.packId ||
+        meta.packName ||
+        meta.author ||
+        (meta.emojis && meta.emojis.length > 0)),
+  );
 }
 
 export function parseWebpChunks(bytes: Uint8Array): WebpChunk[] {
@@ -65,14 +77,16 @@ export function parseWebpChunks(bytes: Uint8Array): WebpChunk[] {
     throw new Error('Header RIFF WEBP tidak valid.');
   }
 
+  const riffPayloadEnd = Math.min(bytes.length, 8 + readU32LE(bytes, 4));
   const chunks: WebpChunk[] = [];
   let offset = 12;
-  while (offset + 8 <= bytes.length) {
+
+  while (offset + 8 <= riffPayloadEnd) {
     const fourcc = readFourCC(bytes, offset);
     const size = readU32LE(bytes, offset + 4);
     const dataStart = offset + 8;
     const dataEnd = dataStart + size;
-    if (dataEnd > bytes.length) break;
+    if (dataEnd > riffPayloadEnd) break;
 
     chunks.push({
       fourcc,
@@ -114,21 +128,22 @@ function getDimensionsAndAlpha(chunks: WebpChunk[]): {
   height: number;
   hasAlpha: boolean;
 } {
-  const vp8x = chunks.find((c) => c.fourcc === 'VP8X');
-  if (vp8x && vp8x.data.length >= 10) {
-    const d = vp8x.data;
-    const width = (d[4]! | (d[5]! << 8) | (d[6]! << 16)) + 1;
-    const height = (d[7]! | (d[8]! << 8) | (d[9]! << 16)) + 1;
-    return { width, height, hasAlpha: Boolean(d[0]! & FLAG_ALPHA) };
-  }
+  const hasAlphChunk = chunks.some((c) => c.fourcc === 'ALPH');
 
   const vp8 = chunks.find((c) => c.fourcc === 'VP8 ');
-  if (vp8 && vp8.data.length >= 10) {
+  if (
+    vp8 &&
+    vp8.data.length >= 10 &&
+    vp8.data[3] === 0x9d &&
+    vp8.data[4] === 0x01 &&
+    vp8.data[5] === 0x2a
+  ) {
     const d = vp8.data;
     const width = (d[6]! | (d[7]! << 8)) & 0x3fff;
     const height = (d[8]! | (d[9]! << 8)) & 0x3fff;
-    const hasAlpha = chunks.some((c) => c.fourcc === 'ALPH');
-    return { width, height, hasAlpha };
+    if (width > 0 && height > 0) {
+      return { width, height, hasAlpha: hasAlphChunk };
+    }
   }
 
   const vp8l = chunks.find((c) => c.fourcc === 'VP8L');
@@ -140,7 +155,19 @@ function getDimensionsAndAlpha(chunks: WebpChunk[]): {
     return { width, height, hasAlpha };
   }
 
-  return { width: 512, height: 512, hasAlpha: true };
+  const vp8x = chunks.find((c) => c.fourcc === 'VP8X');
+  if (vp8x && vp8x.data.length >= 10) {
+    const d = vp8x.data;
+    const width = (d[4]! | (d[5]! << 8) | (d[6]! << 16)) + 1;
+    const height = (d[7]! | (d[8]! << 8) | (d[9]! << 16)) + 1;
+    return {
+      width,
+      height,
+      hasAlpha: hasAlphChunk || Boolean(d[0]! & FLAG_ALPHA),
+    };
+  }
+
+  return { width: 512, height: 512, hasAlpha: hasAlphChunk };
 }
 
 function makeVp8xChunk(
@@ -149,7 +176,7 @@ function makeVp8xChunk(
   flags: number,
 ): WebpChunk {
   const data = new Uint8Array(10);
-  data[0] = flags;
+  data[0] = flags & 0x3e; // Hanya bit flag valid (ICC/Alpha/EXIF/XMP/Anim)
   writeU24LE(data, 4, Math.max(0, width - 1));
   writeU24LE(data, 7, Math.max(0, height - 1));
   return { fourcc: 'VP8X', data };
@@ -169,7 +196,7 @@ export function buildStickerExifPayload(meta: StickerMetadata): Uint8Array {
 
   const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
 
-  // Minimal TIFF little-endian header with 1 IFD entry (tag 0x5741 = "AW")
+  // Minimal TIFF little-endian header WhatsApp dengan 1 IFD entry (tag 0x5741 = "AW")
   const header = new Uint8Array([
     0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57,
     0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00,
@@ -186,27 +213,34 @@ export function injectWebpExif(
   webpBytes: Uint8Array,
   meta: StickerMetadata,
 ): Uint8Array {
-  if (!meta.packName && !meta.author && (!meta.emojis || meta.emojis.length === 0)) {
+  if (!hasStickerMetadata(meta)) {
     return webpBytes;
   }
 
-  const chunks = parseWebpChunks(webpBytes).filter((c) => c.fourcc !== 'EXIF');
-  const { width, height, hasAlpha } = getDimensionsAndAlpha(chunks);
+  const parsed = parseWebpChunks(webpBytes);
+  const existingVp8x = parsed.find((c) => c.fourcc === 'VP8X');
+  const otherChunks = parsed.filter(
+    (c) => c.fourcc !== 'EXIF' && c.fourcc !== 'VP8X',
+  );
+  const { width, height, hasAlpha } = getDimensionsAndAlpha(parsed);
   const exifData = buildStickerExifPayload(meta);
 
-  const existingVp8x = chunks.find((c) => c.fourcc === 'VP8X');
-  if (existingVp8x) {
+  let vp8xChunk: WebpChunk;
+  if (existingVp8x && existingVp8x.data.length >= 10) {
     const updated = new Uint8Array(existingVp8x.data);
-    updated[0] = (updated[0] ?? 0) | FLAG_EXIF;
-    existingVp8x.data = updated;
+    updated[0] = (updated[0] ?? 0) | FLAG_EXIF | (hasAlpha ? FLAG_ALPHA : 0);
+    vp8xChunk = { fourcc: 'VP8X', data: updated };
   } else {
     let flags = FLAG_EXIF;
     if (hasAlpha) flags |= FLAG_ALPHA;
-    chunks.unshift(makeVp8xChunk(width, height, flags));
+    vp8xChunk = makeVp8xChunk(width, height, flags);
   }
 
-  chunks.push({ fourcc: 'EXIF', data: exifData });
-  return buildWebpFromChunks(chunks);
+  return buildWebpFromChunks([
+    vp8xChunk,
+    ...otherChunks,
+    { fourcc: 'EXIF', data: exifData },
+  ]);
 }
 
 export function readWebpExif(webpBytes: Uint8Array): StickerMetadata | null {
@@ -215,7 +249,27 @@ export function readWebpExif(webpBytes: Uint8Array): StickerMetadata | null {
   if (!exif || exif.data.length <= 22) return null;
 
   try {
-    const jsonText = new TextDecoder().decode(exif.data.subarray(22));
+    let payloadSlice = exif.data.subarray(22);
+
+    // Baca offset & panjang payload dari TIFF IFD jika header valid (mendukung 22-byte & 26-byte)
+    if (
+      exif.data[0] === 0x49 &&
+      exif.data[1] === 0x49 &&
+      exif.data[2] === 0x2a &&
+      exif.data[3] === 0x00
+    ) {
+      const count = readU32LE(exif.data, 14);
+      const valueOffset = readU32LE(exif.data, 18);
+      if (
+        valueOffset >= 22 &&
+        count > 0 &&
+        valueOffset + count <= exif.data.length
+      ) {
+        payloadSlice = exif.data.subarray(valueOffset, valueOffset + count);
+      }
+    }
+
+    const jsonText = new TextDecoder().decode(payloadSlice);
     const parsed = JSON.parse(jsonText) as Record<string, unknown>;
     return {
       packId:
@@ -249,20 +303,39 @@ export function muxAnimatedWebp(
     throw new Error('Tidak ada frame untuk stiker animasi.');
   }
 
+  const canvasW = Math.max(1, Math.round(width));
+  const canvasH = Math.max(1, Math.round(height));
+
   let anyAlpha = false;
   const anmfChunks: WebpChunk[] = [];
 
   for (const frame of frames) {
     const parsed = parseWebpChunks(frame.webpBytes);
-    const frameSubChunks = parsed.filter(
-      (c) => c.fourcc === 'ALPH' || c.fourcc === 'VP8 ' || c.fourcc === 'VP8L',
-    );
-    if (frameSubChunks.length === 0) {
+    const alphChunk = parsed.find((c) => c.fourcc === 'ALPH');
+    const vp8Chunk = parsed.find((c) => c.fourcc === 'VP8 ');
+    const vp8lChunk = parsed.find((c) => c.fourcc === 'VP8L');
+
+    // Urutan sub-chunk ANMF sesuai spesifikasi WebP:
+    // VP8L berdiri sendiri, atau ALPH (opsional) tepat sebelum VP8.
+    let frameSubChunks: WebpChunk[];
+    if (vp8lChunk) {
+      frameSubChunks = [vp8lChunk];
+    } else if (vp8Chunk) {
+      frameSubChunks = alphChunk ? [alphChunk, vp8Chunk] : [vp8Chunk];
+    } else {
       throw new Error('Frame WebP tidak memiliki bitstream gambar.');
     }
 
     const info = getDimensionsAndAlpha(parsed);
-    if (info.hasAlpha) anyAlpha = true;
+    if (info.hasAlpha || alphChunk) {
+      anyAlpha = true;
+    }
+
+    const frameW = Math.min(canvasW, Math.max(1, info.width));
+    const frameH = Math.min(canvasH, Math.max(1, info.height));
+    const safeDurationMs = Number.isFinite(frame.durationMs)
+      ? Math.min(MAX_U24, Math.max(10, Math.round(frame.durationMs)))
+      : 100;
 
     let subSize = 0;
     for (const sc of frameSubChunks) {
@@ -273,9 +346,9 @@ export function muxAnimatedWebp(
     // frameX = 0, frameY = 0
     writeU24LE(anmfData, 0, 0);
     writeU24LE(anmfData, 3, 0);
-    writeU24LE(anmfData, 6, Math.max(0, width - 1));
-    writeU24LE(anmfData, 9, Math.max(0, height - 1));
-    writeU24LE(anmfData, 12, Math.max(10, Math.round(frame.durationMs)));
+    writeU24LE(anmfData, 6, frameW - 1);
+    writeU24LE(anmfData, 9, frameH - 1);
+    writeU24LE(anmfData, 12, safeDurationMs);
     // bit 0 = 1 (dispose to background), bit 1 = 1 (do not blend)
     anmfData[15] = 0x03;
 
@@ -294,22 +367,20 @@ export function muxAnimatedWebp(
     anmfChunks.push({ fourcc: 'ANMF', data: anmfData });
   }
 
-  const hasMeta = Boolean(
-    meta && (meta.packName || meta.author || (meta.emojis && meta.emojis.length)),
-  );
+  const includeMeta = hasStickerMetadata(meta);
 
   let flags = FLAG_ANIM;
   if (anyAlpha) flags |= FLAG_ALPHA;
-  if (hasMeta) flags |= FLAG_EXIF;
+  if (includeMeta) flags |= FLAG_EXIF;
 
-  const animData = new Uint8Array(6); // bgra=0, loopCount=0 (infinite)
+  const animData = new Uint8Array(6); // bgra=0 (transparan), loopCount=0 (loop tak terbatas)
   const allChunks: WebpChunk[] = [
-    makeVp8xChunk(width, height, flags),
+    makeVp8xChunk(canvasW, canvasH, flags),
     { fourcc: 'ANIM', data: animData },
     ...anmfChunks,
   ];
 
-  if (hasMeta && meta) {
+  if (includeMeta) {
     allChunks.push({ fourcc: 'EXIF', data: buildStickerExifPayload(meta) });
   }
 

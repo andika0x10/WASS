@@ -1,5 +1,5 @@
 export const STICKER_SIZE_PX = 512;
-export const MAX_STICKER_BYTES = 1000 * 1024; // ~1 MiB safe ceiling (< 1 MiB)
+export const MAX_STICKER_BYTES = 500 * 1024; // 500 KB (standar mulus animated sticker WhatsApp)
 export const MAX_AUDIO_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_ANIMATION_SECONDS = 6;
 
@@ -25,17 +25,16 @@ export function validateStickerPayload(
   sizeBytes: number,
   mimetype: string,
 ): ValidationResult {
-  if (mimetype !== 'image/webp') {
+  if (!mimetype || mimetype.toLowerCase() !== 'image/webp') {
     return { valid: false, error: 'Format stiker harus WebP.' };
   }
   if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
     return { valid: false, error: 'Data stiker kosong.' };
   }
   if (sizeBytes > MAX_STICKER_BYTES) {
-    const mb = (sizeBytes / (1024 * 1024)).toFixed(2);
     return {
       valid: false,
-      error: `Ukuran stiker terlalu besar (${mb} MB). Maksimal 1 MB.`,
+      error: `Ukuran stiker terlalu besar (${formatBytes(sizeBytes)}). Maksimal ${formatBytes(MAX_STICKER_BYTES)}.`,
     };
   }
   return { valid: true };
