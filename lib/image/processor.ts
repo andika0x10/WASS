@@ -197,7 +197,11 @@ function drawCroppedSquare(
   );
 }
 
-function canvasToWebpBytesSync(
+/**
+ * Menggunakan toDataURL (mengembalikan string primitif) agar aman dari
+ * error Xray / cross-compartment Promise & ArrayBuffer di Firefox content script.
+ */
+function canvasToWebpBytes(
   canvas: HTMLCanvasElement,
   quality: number,
 ): Uint8Array {
@@ -217,27 +221,10 @@ function canvasToWebpBytesSync(
   return bytes;
 }
 
-async function canvasToWebpBytes(
-  canvas: HTMLCanvasElement,
-  quality: number,
-): Promise<Uint8Array> {
-  if (typeof canvas.toBlob !== 'function') {
-    return canvasToWebpBytesSync(canvas, quality);
-  }
-
-  const blob = await new Promise<Blob | null>((resolve) => {
-    canvas.toBlob((b) => resolve(b), 'image/webp', quality);
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, 0);
   });
-
-  if (!blob) {
-    return canvasToWebpBytesSync(canvas, quality);
-  }
-
-  if (blob.type && blob.type !== 'image/webp') {
-    throw new Error(`Browser mengembalikan ${blob.type} alih-alih image/webp.`);
-  }
-
-  return new Uint8Array(await blob.arrayBuffer());
 }
 
 export async function buildStaticStickerWebp(
@@ -263,7 +250,7 @@ export async function buildStaticStickerWebp(
   let best: Uint8Array | null = null;
 
   for (const q of qualities) {
-    const raw = await canvasToWebpBytes(canvas, q);
+    const raw = canvasToWebpBytes(canvas, q);
     const withExif = meta ? injectWebpExif(raw, meta) : raw;
     best = withExif;
     if (withExif.byteLength <= MAX_STICKER_BYTES) {
@@ -283,18 +270,24 @@ interface RawFrame {
 }
 
 function waitForAnimationFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 60);
+    window.requestAnimationFrame(finish);
+  });
 }
 
 function waitForVideoReadyData(
   video: HTMLVideoElement,
   timeoutMs = 5000,
 ): Promise<void> {
-  if (
-    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-    video.videoWidth > 0 &&
-    video.videoHeight > 0
-  ) {
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
     return Promise.resolve();
   }
 
@@ -305,10 +298,7 @@ function waitForVideoReadyData(
     }, timeoutMs);
 
     const onReady = () => {
-      if (
-        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-        video.videoWidth > 0
-      ) {
+      if (video.readyState >= 2 && video.videoWidth > 0) {
         cleanup();
         resolve();
       }
@@ -334,6 +324,39 @@ function waitForVideoReadyData(
   });
 }
 
+/**
+ * Warm-up hardware decoder tanpa me-await Promise dari video.play()
+ * agar aman dari error Xray lintas compartment di Firefox.
+ */
+function warmUpVideoDecoder(video: HTMLVideoElement): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('playing', finish);
+      video.removeEventListener('timeupdate', finish);
+      try {
+        video.pause();
+      } catch {
+        // Abaikan error pause
+      }
+      resolve();
+    };
+
+    const timer = window.setTimeout(finish, 250);
+    video.addEventListener('playing', finish, { once: true });
+    video.addEventListener('timeupdate', finish, { once: true });
+
+    try {
+      void video.play();
+    } catch {
+      finish();
+    }
+  });
+}
+
 function seekVideoFrame(
   video: HTMLVideoElement,
   targetTime: number,
@@ -347,7 +370,7 @@ function seekVideoFrame(
 
   if (
     Math.abs(video.currentTime - clampedTime) < 0.002 &&
-    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+    video.readyState >= 2
   ) {
     return Promise.resolve();
   }
@@ -388,56 +411,6 @@ function seekVideoFrame(
   });
 }
 
-async function captureVideoFrameToCanvas(
-  video: HTMLVideoElement,
-  crop: CropSquare | VisualTransform,
-  textLayers: TextLayer[],
-): Promise<HTMLCanvasElement> {
-  // Tunggu 2 tick compositor agar tekstur GPU frame terbaru selesai di-upload
-  await waitForAnimationFrame();
-  await waitForAnimationFrame();
-
-  const canvas = document.createElement('canvas');
-  canvas.width = STICKER_SIZE_PX;
-  canvas.height = STICKER_SIZE_PX;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Canvas 2D tidak tersedia.');
-  }
-
-  // createImageBitmap memaksa decode frame aktif selesai sebelum digambar
-  if (typeof createImageBitmap === 'function') {
-    try {
-      const bitmap = await createImageBitmap(video);
-      try {
-        drawCroppedSquare(
-          ctx,
-          bitmap,
-          bitmap.width,
-          bitmap.height,
-          crop,
-          textLayers,
-        );
-        return canvas;
-      } finally {
-        bitmap.close();
-      }
-    } catch {
-      // Fallback ke drawImage langsung jika createImageBitmap gagal
-    }
-  }
-
-  drawCroppedSquare(
-    ctx,
-    video,
-    video.videoWidth,
-    video.videoHeight,
-    crop,
-    textLayers,
-  );
-  return canvas;
-}
-
 async function extractVideoFrames(
   file: File,
   crop: CropSquare | VisualTransform,
@@ -453,30 +426,23 @@ async function extractVideoFrames(
   video.playsInline = true;
   video.preload = 'auto';
 
-  // Pasang off-screen di DOM (jangan display: none) agar browser tidak menunda render GPU
-  Object.assign(video.style, {
-    position: 'fixed',
-    left: '-9999px',
-    top: '-9999px',
-    width: '1px',
-    height: '1px',
-    opacity: '0.001',
-    pointerEvents: 'none',
-  });
+  // Pasang off-screen di DOM (jangan display: none) tanpa Object.assign agar aman di Firefox Xray
+  video.style.position = 'fixed';
+  video.style.left = '-9999px';
+  video.style.top = '-9999px';
+  video.style.width = '2px';
+  video.style.height = '2px';
+  video.style.opacity = '0.001';
+  video.style.pointerEvents = 'none';
   document.body.appendChild(video);
+
+  let canUseVideoBitmap = typeof createImageBitmap === 'function';
 
   try {
     video.src = url;
     video.load();
     await waitForVideoReadyData(video, 8000);
-
-    // Warm-up hardware decoder sekali agar seek di tengah GOP tidak mengembalikan frame lama
-    try {
-      await video.play();
-      video.pause();
-    } catch {
-      // Abaikan jika browser memblokir autoplay; lanjutkan seek langsung
-    }
+    await warmUpVideoDecoder(video);
 
     const videoDur =
       Number.isFinite(video.duration) && video.duration > 0
@@ -508,12 +474,57 @@ async function extractVideoFrames(
         try {
           await seekVideoFrame(video, targetTime + 0.005, 6000);
         } catch {
-          // Lanjut ambil frame yang tersedia jika video benar-benar stuck di timestamp ini
+          // Lanjut ambil frame yang tersedia jika video stuck di timestamp ini
         }
       }
 
       await waitForVideoReadyData(video, 5000);
-      const canvas = await captureVideoFrameToCanvas(video, crop, textLayers);
+      // Tunggu 2 tick compositor agar frame terbaru selesai di-upload ke GPU
+      await waitForAnimationFrame();
+      await waitForAnimationFrame();
+
+      const canvas = document.createElement('canvas');
+      canvas.width = STICKER_SIZE_PX;
+      canvas.height = STICKER_SIZE_PX;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas 2D tidak tersedia.');
+      }
+
+      let drawn = false;
+      if (canUseVideoBitmap) {
+        try {
+          const bitmap = await createImageBitmap(video);
+          try {
+            drawCroppedSquare(
+              ctx,
+              bitmap,
+              bitmap.width,
+              bitmap.height,
+              crop,
+              textLayers,
+            );
+            drawn = true;
+          } finally {
+            bitmap.close();
+          }
+        } catch {
+          // Nonaktifkan untuk frame berikutnya jika diblokir Xray / browser
+          canUseVideoBitmap = false;
+        }
+      }
+
+      if (!drawn) {
+        drawCroppedSquare(
+          ctx,
+          video,
+          video.videoWidth,
+          video.videoHeight,
+          crop,
+          textLayers,
+        );
+      }
+
       frames.push({ canvas, durationMs: frameDurationMs });
       onProgress?.((i + 1) / Math.max(1, timestamps.length));
     }
@@ -663,8 +674,7 @@ export async function buildAnimatedStickerWebp(
 
   onProgress?.(45);
 
-  // Kompresi adaptif bertahap: turunkan kualitas dulu, lalu kurangi kepadatan frame
-  // sampai hasil WebP animasi berada di bawah 490 KB (standar mulus WhatsApp ≤ 500 KB).
+  // Kompresi adaptif bertahap sampai hasil WebP animasi <= 490 KB (standar mulus WhatsApp <= 500 KB)
   const attempts: Array<{ quality: number; frameRatio: number }> = [
     { quality: 0.68, frameRatio: 1.0 },
     { quality: 0.54, frameRatio: 1.0 },
@@ -694,7 +704,7 @@ export async function buildAnimatedStickerWebp(
 
     for (let i = 0; i < sampledFrames.length; i++) {
       const frame = sampledFrames[i]!;
-      const webpBytes = await canvasToWebpBytes(frame.canvas, quality);
+      const webpBytes = canvasToWebpBytes(frame.canvas, quality);
       encodedFrames.push({ webpBytes, durationMs: frame.durationMs });
     }
 
@@ -715,6 +725,8 @@ export async function buildAnimatedStickerWebp(
       onProgress?.(100);
       return new Blob([muxed.buffer as ArrayBuffer], { type: 'image/webp' });
     }
+
+    await yieldToMain();
   }
 
   onProgress?.(100);
