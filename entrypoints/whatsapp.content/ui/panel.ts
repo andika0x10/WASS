@@ -215,7 +215,7 @@ export class SoundStickerDrawer {
 
     this.sizeBadgeEl = document.createElement('span');
     this.sizeBadgeEl.className = 'ssm-size-badge';
-    this.sizeBadgeEl.textContent = 'Maks 1 MB';
+    this.sizeBadgeEl.textContent = `Maks ${formatBytes(MAX_STICKER_BYTES)}`;
 
     const actions = document.createElement('div');
     actions.className = 'ssm-footer-actions';
@@ -248,7 +248,7 @@ export class SoundStickerDrawer {
     this.playback = new SyncPlaybackController(this.store, this.stageView);
 
     this.inspectorView = new InspectorView(this.store, {
-      onUploadAudio: (f) => void this.loadAudioBlob(f),
+      onUploadAudio: (f) => void this.loadAudioBlob(f, 'file'),
       onToggleRecord: () => void this.toggleRecording(),
       onUseVideoAudio: (enabled) => void this.handleToggleVideoAudio(enabled),
       onClearAudio: () => this.clearAudio(),
@@ -592,7 +592,6 @@ export class SoundStickerDrawer {
       );
       this.store.lastBuiltSticker = null;
       this.store.useVideoAudio = false;
-      this.store.isTrimLinked = false;
       this.store.clearHistory();
       this.store.emit('visual', 'canvas', 'timeline', 'tool', 'footer');
 
@@ -620,36 +619,32 @@ export class SoundStickerDrawer {
     this.store.cropModeActive = false;
     this.store.lastBuiltSticker = null;
     this.store.useVideoAudio = false;
-    this.store.isTrimLinked = false;
     this.setError('');
     this.store.emit('visual', 'canvas', 'timeline', 'tool', 'footer');
   }
 
-  private async loadAudioBlob(blob: Blob, linkWithVideo = false): Promise<void> {
+  private async loadAudioBlob(
+    blob: Blob,
+    sourceKind: 'video' | 'file' | 'mic' = 'file',
+  ): Promise<void> {
     this.setError('');
     this.playback.stopAndReset();
     try {
       const decoded = await decodeAudioBlob(blob, 64);
       this.store.audio = decoded;
-      if (linkWithVideo && this.store.hasAnimatedVisual()) {
-        this.store.isTrimLinked = true;
-        this.store.audioStart = Math.min(
-          this.store.animStart,
-          Math.max(0, decoded.durationSec - 0.2),
-        );
-        this.store.audioEnd = Math.min(
-          decoded.durationSec,
-          Math.max(this.store.audioStart + 0.2, this.store.animEnd),
-        );
-      } else {
-        this.store.isTrimLinked = false;
-        this.store.audioStart = 0;
-        this.store.audioEnd = decoded.durationSec;
-      }
+      this.store.audioSourceKind = sourceKind;
+      this.store.useVideoAudio = sourceKind === 'video';
+      // Always start with full audio range so user can freely trim anywhere
+      // (including before video start or longer than 6s) without being locked to video.
+      this.store.audioStart = 0;
+      this.store.audioEnd = Number(Math.max(0.2, decoded.durationSec).toFixed(2));
       this.store.emit('audio', 'timeline', 'footer');
     } catch {
       this.setError('File tidak memiliki trek audio yang dapat diputar.');
       this.store.useVideoAudio = false;
+      if (this.store.audioSourceKind === 'video') {
+        this.store.audioSourceKind = 'none';
+      }
       this.store.emit('audio');
     }
   }
@@ -657,10 +652,13 @@ export class SoundStickerDrawer {
   private async handleToggleVideoAudio(enabled: boolean): Promise<void> {
     this.store.useVideoAudio = enabled;
     if (enabled && this.store.visual) {
-      await this.loadAudioBlob(this.store.visual.file, true);
+      await this.loadAudioBlob(this.store.visual.file, 'video');
     } else {
-      this.store.isTrimLinked = false;
-      this.store.emit('audio', 'timeline');
+      if (this.store.audioSourceKind === 'video') {
+        this.clearAudio();
+      } else {
+        this.store.emit('audio', 'timeline');
+      }
     }
   }
 
@@ -668,7 +666,7 @@ export class SoundStickerDrawer {
     this.playback.stopAndReset();
     this.store.audio = null;
     this.store.useVideoAudio = false;
-    this.store.isTrimLinked = false;
+    this.store.audioSourceKind = 'none';
     this.store.emit('audio', 'timeline', 'footer');
   }
 
@@ -693,7 +691,7 @@ export class SoundStickerDrawer {
       this.store.isRecording = false;
       try {
         const blob = await this.recorder.stop();
-        await this.loadAudioBlob(blob, false);
+        await this.loadAudioBlob(blob, 'mic');
       } catch (err) {
         this.setError(
           err instanceof Error ? err.message : 'Gagal merekam suara.',
@@ -730,12 +728,13 @@ export class SoundStickerDrawer {
   }
 
   private updateFooterState(): void {
+    const maxLabel = formatBytes(MAX_STICKER_BYTES);
     if (this.store.lastBuiltSticker) {
       const over = this.store.lastBuiltSticker.size > MAX_STICKER_BYTES;
-      this.sizeBadgeEl.textContent = `${formatBytes(this.store.lastBuiltSticker.size)} / 1 MB`;
+      this.sizeBadgeEl.textContent = `${formatBytes(this.store.lastBuiltSticker.size)} / ${maxLabel}`;
       this.sizeBadgeEl.classList.toggle('is-over', over);
     } else {
-      this.sizeBadgeEl.textContent = 'Maks 1 MB';
+      this.sizeBadgeEl.textContent = `Maks ${maxLabel}`;
       this.sizeBadgeEl.classList.remove('is-over');
     }
 

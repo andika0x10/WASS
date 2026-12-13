@@ -1,6 +1,6 @@
 {
   "name": "wa-sound-sticker-maker",
-  "version": "1.0.1",
+  "version": "1.0.5",
   "private": true,
   "description": "Create and send sound stickers directly on WhatsApp Web (Chrome & Firefox)",
   "type": "module",

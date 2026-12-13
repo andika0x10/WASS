@@ -164,13 +164,19 @@ async function probeAnimatedImage(
       return { isAnimated: false, durationSec: 0 };
     }
 
-    // Sample first frame duration to estimate total duration quickly
-    const first = await decoder.decode({ frameIndex: 0 });
-    const frameDurUs = first.image.duration ?? 100_000;
-    first.image.close();
+    // Sum frame durations (up to first 200 frames) for accurate GIF/WebP duration
+    const sampleLimit = Math.min(track.frameCount, 200);
+    let totalUs = 0;
+    for (let i = 0; i < sampleLimit; i++) {
+      const decoded = await decoder.decode({ frameIndex: i });
+      const d = decoded.image.duration ?? 100_000;
+      totalUs += d > 0 ? d : 100_000;
+      decoded.image.close();
+    }
     decoder.close();
 
-    const totalSec = Math.max(0.5, (frameDurUs * track.frameCount) / 1_000_000);
+    const avgUs = totalUs / Math.max(1, sampleLimit);
+    const totalSec = Math.max(0.5, (avgUs * track.frameCount) / 1_000_000);
     return { isAnimated: true, durationSec: totalSec };
   } catch {
     return { isAnimated: false, durationSec: 0 };
@@ -227,24 +233,62 @@ function yieldToMain(): Promise<void> {
   });
 }
 
+async function loadStaticImageSource(
+  file: File,
+): Promise<{ source: CanvasImageSource; width: number; height: number; cleanup: () => void }> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        cleanup: () => bitmap.close(),
+      };
+    } catch {
+      // Fallback to HTMLImageElement if createImageBitmap fails (e.g. Firefox Xray)
+    }
+  }
+
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Gagal memuat gambar sumber.'));
+    };
+    img.src = url;
+  });
+  return {
+    source: img,
+    width: img.naturalWidth || STICKER_SIZE_PX,
+    height: img.naturalHeight || STICKER_SIZE_PX,
+    cleanup: () => URL.revokeObjectURL(url),
+  };
+}
+
 export async function buildStaticStickerWebp(
   file: File,
   crop: CropSquare | VisualTransform,
   meta?: StickerMetadata,
   textLayers: TextLayer[] = [],
 ): Promise<Blob> {
-  const bitmap = await createImageBitmap(file);
+  const loaded = await loadStaticImageSource(file);
   const canvas = document.createElement('canvas');
   canvas.width = STICKER_SIZE_PX;
   canvas.height = STICKER_SIZE_PX;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    bitmap.close();
+    loaded.cleanup();
     throw new Error('Canvas 2D tidak tersedia.');
   }
 
-  drawCroppedSquare(ctx, bitmap, bitmap.width, bitmap.height, crop, textLayers);
-  bitmap.close();
+  try {
+    drawCroppedSquare(ctx, loaded.source, loaded.width, loaded.height, crop, textLayers);
+  } finally {
+    loaded.cleanup();
+  }
 
   const qualities = [0.92, 0.82, 0.72, 0.6, 0.48, 0.36, 0.25];
   let best: Uint8Array | null = null;
@@ -411,6 +455,37 @@ function seekVideoFrame(
   });
 }
 
+function waitForVideoFramePresented(
+  video: HTMLVideoElement,
+  timeoutMs = 80,
+): Promise<void> {
+  const rvfc = (
+    video as unknown as {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+    }
+  ).requestVideoFrameCallback;
+
+  if (typeof rvfc === 'function') {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      try {
+        rvfc.call(video, finish);
+      } catch {
+        finish();
+      }
+    });
+  }
+
+  return waitForAnimationFrame();
+}
+
 async function extractVideoFrames(
   file: File,
   crop: CropSquare | VisualTransform,
@@ -426,13 +501,15 @@ async function extractVideoFrames(
   video.playsInline = true;
   video.preload = 'auto';
 
-  // Pasang off-screen di DOM (jangan display: none) tanpa Object.assign agar aman di Firefox Xray
+  // Pasang di dalam viewport (bukan -9999px) agar Chrome/Firefox tidak melakukan
+  // off-screen video decode throttling, dan set style satu per satu (aman Firefox Xray).
   video.style.position = 'fixed';
-  video.style.left = '-9999px';
-  video.style.top = '-9999px';
-  video.style.width = '2px';
-  video.style.height = '2px';
+  video.style.left = '0px';
+  video.style.top = '0px';
+  video.style.width = '4px';
+  video.style.height = '4px';
   video.style.opacity = '0.001';
+  video.style.zIndex = '-1';
   video.style.pointerEvents = 'none';
   document.body.appendChild(video);
 
@@ -454,12 +531,14 @@ async function extractVideoFrames(
       safeStart + MAX_ANIMATION_SECONDS,
       Math.max(safeStart + 0.5, endSec),
     );
-    const stepSec = 1 / fps;
-    const frameDurationMs = Math.round(stepSec * 1000);
+    const clipDur = Math.max(0.3, safeEnd - safeStart);
+    const frameCount = Math.max(2, Math.round(clipDur * fps));
+    const stepSec = clipDur / frameCount;
+    const frameDurationMs = Math.max(20, Math.round(stepSec * 1000));
     const timestamps: number[] = [];
 
-    for (let t = safeStart; t < safeEnd - 0.01; t += stepSec) {
-      timestamps.push(t);
+    for (let i = 0; i < frameCount; i++) {
+      timestamps.push(Math.min(safeEnd - 0.002, safeStart + i * stepSec));
     }
 
     const frames: RawFrame[] = [];
@@ -479,8 +558,8 @@ async function extractVideoFrames(
       }
 
       await waitForVideoReadyData(video, 5000);
-      // Tunggu 2 tick compositor agar frame terbaru selesai di-upload ke GPU
-      await waitForAnimationFrame();
+      // Pastikan frame terbaru selesai dipresentasikan ke compositor/GPU
+      await waitForVideoFramePresented(video, 80);
       await waitForAnimationFrame();
 
       const canvas = document.createElement('canvas');
@@ -544,26 +623,30 @@ async function extractAnimatedImageFrames(
   crop: CropSquare | VisualTransform,
   startSec: number,
   endSec: number,
-  maxFrames = 60,
+  targetFps = 12,
   textLayers: TextLayer[] = [],
+  onProgress?: (ratio: number) => void,
 ): Promise<RawFrame[]> {
   const DecoderCtor = (globalThis as unknown as { ImageDecoder?: any })
     .ImageDecoder;
   if (!DecoderCtor) {
     // Fallback: treat as static image if ImageDecoder is unavailable
-    const bitmap = await createImageBitmap(file);
+    const loaded = await loadStaticImageSource(file);
     const canvas = document.createElement('canvas');
     canvas.width = STICKER_SIZE_PX;
     canvas.height = STICKER_SIZE_PX;
-    drawCroppedSquare(
-      canvas.getContext('2d')!,
-      bitmap,
-      bitmap.width,
-      bitmap.height,
-      crop,
-      textLayers,
-    );
-    bitmap.close();
+    try {
+      drawCroppedSquare(
+        canvas.getContext('2d')!,
+        loaded.source,
+        loaded.width,
+        loaded.height,
+        crop,
+        textLayers,
+      );
+    } finally {
+      loaded.cleanup();
+    }
     return [{ canvas, durationMs: 100 }];
   }
 
@@ -573,16 +656,24 @@ async function extractAnimatedImageFrames(
   const track = decoder.tracks.selectedTrack;
   const frameCount: number = track?.frameCount ?? 1;
 
+  const maxDurSec = Math.min(endSec, startSec + MAX_ANIMATION_SECONDS);
+  const clipDurSec = Math.max(0.3, maxDurSec - startSec);
+  const stepSec = 1 / Math.max(6, targetFps);
+  const frameDurationMs = Math.max(20, Math.round(stepSec * 1000));
+
   const frames: RawFrame[] = [];
   let elapsedSec = 0;
-  const maxDurSec = Math.min(endSec, startSec + MAX_ANIMATION_SECONDS);
+  let nextSampleSec = startSec;
 
-  for (let i = 0; i < frameCount && frames.length < maxFrames; i++) {
+  for (let i = 0; i < frameCount; i++) {
     const res = await decoder.decode({ frameIndex: i });
     const img = res.image;
     const durSec = Math.max(0.02, (img.duration ?? 100_000) / 1_000_000);
+    const frameEndSec = elapsedSec + durSec;
 
-    if (elapsedSec + durSec >= startSec && elapsedSec < maxDurSec) {
+    // Sample uniformly across [startSec, maxDurSec] so high-FPS GIFs (30-50fps)
+    // are never truncated early and play smoothly with constant frame timing.
+    if (frameEndSec >= nextSampleSec && elapsedSec < maxDurSec) {
       const canvas = document.createElement('canvas');
       canvas.width = STICKER_SIZE_PX;
       canvas.height = STICKER_SIZE_PX;
@@ -595,11 +686,18 @@ async function extractAnimatedImageFrames(
         crop,
         textLayers,
       );
-      frames.push({ canvas, durationMs: Math.round(durSec * 1000) });
+
+      while (nextSampleSec < frameEndSec && nextSampleSec < maxDurSec) {
+        frames.push({ canvas, durationMs: frameDurationMs });
+        nextSampleSec += stepSec;
+      }
+      onProgress?.(
+        Math.min(1, (nextSampleSec - startSec) / Math.max(0.1, clipDurSec)),
+      );
     }
 
     img.close();
-    elapsedSec += durSec;
+    elapsedSec = frameEndSec;
     if (elapsedSec >= maxDurSec) break;
   }
 
@@ -608,35 +706,104 @@ async function extractAnimatedImageFrames(
 }
 
 /**
- * Kurangi kepadatan frame secara merata sambil mempertahankan total durasi animasi.
+ * Kurangi kepadatan frame secara merata berbasis waktu dengan durasi per frame
+ * yang KONSTAN agar animasi tidak tersendat/jitter (100ms ↔ 200ms).
  */
-function subsampleFrames(
-  frames: RawFrame[],
+export function subsampleFramesUniform<T extends { durationMs: number }>(
+  frames: T[],
   targetCount: number,
-): RawFrame[] {
+): T[] {
   if (frames.length <= targetCount) return frames;
 
   const safeTarget = Math.max(2, targetCount);
-  const step = frames.length / safeTarget;
-  const sampled: RawFrame[] = [];
+  let totalMs = 0;
+  const cumulativeEndMs: number[] = [];
+  for (const f of frames) {
+    totalMs += Math.max(10, f.durationMs);
+    cumulativeEndMs.push(totalMs);
+  }
+
+  const uniformMs = Math.max(20, Math.round(totalMs / safeTarget));
+  const sampled: T[] = [];
+  let srcIdx = 0;
 
   for (let i = 0; i < safeTarget; i++) {
-    const startIdx = Math.floor(i * step);
-    const endIdx =
-      i === safeTarget - 1 ? frames.length : Math.floor((i + 1) * step);
-    let combinedDuration = 0;
-
-    for (let j = startIdx; j < Math.max(startIdx + 1, endIdx); j++) {
-      combinedDuration += frames[j]?.durationMs ?? 100;
+    const sampleTimeMs = (i / safeTarget) * totalMs;
+    while (
+      srcIdx < frames.length - 1 &&
+      cumulativeEndMs[srcIdx]! <= sampleTimeMs
+    ) {
+      srcIdx++;
     }
+    const isLast = i === safeTarget - 1;
+    const durationMs = isLast
+      ? Math.max(20, Math.round(totalMs - uniformMs * (safeTarget - 1)))
+      : uniformMs;
 
     sampled.push({
-      canvas: frames[startIdx]!.canvas,
-      durationMs: combinedDuration,
+      ...frames[srcIdx]!,
+      durationMs,
     });
   }
 
   return sampled;
+}
+
+interface ContentRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Hitung bounding box konten non-transparan (selaras koordinat genap WebP ANMF).
+ * Menghemat 35-50% ukuran file untuk video 16:9 / 9:16 di mode contain.
+ */
+function detectSharedOpaqueBounds(frames: RawFrame[]): ContentRect | null {
+  if (frames.length === 0) return null;
+  // Cek 3 frame sampel (awal, tengah, akhir) untuk menentukan bounding box gabungan
+  const indices = Array.from(
+    new Set([0, Math.floor(frames.length / 2), frames.length - 1]),
+  );
+
+  let minX = STICKER_SIZE_PX;
+  let minY = STICKER_SIZE_PX;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (const idx of indices) {
+    const ctx = frames[idx]!.canvas.getContext('2d');
+    if (!ctx) return null;
+    const data = ctx.getImageData(0, 0, STICKER_SIZE_PX, STICKER_SIZE_PX).data;
+
+    for (let y = 0; y < STICKER_SIZE_PX; y += 2) {
+      const rowOff = y * STICKER_SIZE_PX * 4;
+      for (let x = 0; x < STICKER_SIZE_PX; x += 2) {
+        if (data[rowOff + x * 4 + 3]! > 4) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+
+  // Beri margin kecil 2px dan bulatkan ke koordinat genap untuk WebP ANMF
+  const x = Math.max(0, (minX - 2) & ~1);
+  const y = Math.max(0, (minY - 2) & ~1);
+  const right = Math.min(STICKER_SIZE_PX, (maxX + 4 + 1) & ~1);
+  const bottom = Math.min(STICKER_SIZE_PX, (maxY + 4 + 1) & ~1);
+  const w = Math.max(2, right - x);
+  const h = Math.max(2, bottom - y);
+
+  const areaRatio = (w * h) / (STICKER_SIZE_PX * STICKER_SIZE_PX);
+  // Hanya aktifkan crop sub-rect jika menghemat minimal 15% area piksel
+  if (areaRatio > 0.85) return null;
+  return { x, y, w, h };
 }
 
 export async function buildAnimatedStickerWebp(
@@ -648,6 +815,13 @@ export async function buildAnimatedStickerWebp(
   textLayers: TextLayer[] = [],
 ): Promise<Blob> {
   onProgress?.(5);
+  const clipDur = Math.max(
+    0.5,
+    Math.min(MAX_ANIMATION_SECONDS, trim.endSec - trim.startSec),
+  );
+  // Gunakan FPS awal yang mulus: 15 fps untuk klip <= 3.5d, 12 fps untuk 3.5-6d
+  const baseFps = clipDur <= 3.5 ? 15 : 12;
+
   const rawFrames =
     source.kind === 'video'
       ? await extractVideoFrames(
@@ -655,7 +829,7 @@ export async function buildAnimatedStickerWebp(
           crop,
           trim.startSec,
           trim.endSec,
-          10,
+          baseFps,
           textLayers,
           (ratio) => onProgress?.(5 + Math.round(ratio * 40)),
         )
@@ -664,8 +838,9 @@ export async function buildAnimatedStickerWebp(
           crop,
           trim.startSec,
           trim.endSec,
-          60,
+          baseFps,
           textLayers,
+          (ratio) => onProgress?.(5 + Math.round(ratio * 40)),
         );
 
   if (rawFrames.length <= 1) {
@@ -674,19 +849,32 @@ export async function buildAnimatedStickerWebp(
 
   onProgress?.(45);
 
-  // Kompresi adaptif bertahap sampai hasil WebP animasi <= 490 KB (standar mulus WhatsApp <= 500 KB)
+  // Deteksi sub-rect konten agar area transparan kosong tidak di-encode berulang di tiap frame
+  const contentRect = detectSharedOpaqueBounds(rawFrames);
+  let cropCanvas: HTMLCanvasElement | null = null;
+  let cropCtx: CanvasRenderingContext2D | null = null;
+  if (contentRect) {
+    cropCanvas = document.createElement('canvas');
+    cropCanvas.width = contentRect.w;
+    cropCanvas.height = contentRect.h;
+    cropCtx = cropCanvas.getContext('2d');
+  }
+
+  // Kompresi adaptif bertahap: pertahankan FPS penuh terlebih dahulu sebelum menurunkan kepadatan frame
+  // dengan durasi frame seragam hingga <= 490 KB (standar mulus WhatsApp <= 500 KB).
   const attempts: Array<{ quality: number; frameRatio: number }> = [
-    { quality: 0.68, frameRatio: 1.0 },
-    { quality: 0.54, frameRatio: 1.0 },
+    { quality: 0.72, frameRatio: 1.0 },
+    { quality: 0.56, frameRatio: 1.0 },
     { quality: 0.42, frameRatio: 1.0 },
-    { quality: 0.48, frameRatio: 0.75 },
-    { quality: 0.36, frameRatio: 0.75 },
-    { quality: 0.38, frameRatio: 0.55 },
-    { quality: 0.28, frameRatio: 0.55 },
-    { quality: 0.3, frameRatio: 0.4 },
-    { quality: 0.22, frameRatio: 0.4 },
-    { quality: 0.2, frameRatio: 0.3 },
-    { quality: 0.14, frameRatio: 0.25 },
+    { quality: 0.32, frameRatio: 1.0 },
+    { quality: 0.44, frameRatio: 0.8 },
+    { quality: 0.32, frameRatio: 0.8 },
+    { quality: 0.36, frameRatio: 0.65 },
+    { quality: 0.26, frameRatio: 0.65 },
+    { quality: 0.3, frameRatio: 0.5 },
+    { quality: 0.22, frameRatio: 0.5 },
+    { quality: 0.22, frameRatio: 0.38 },
+    { quality: 0.16, frameRatio: 0.28 },
   ];
 
   let smallestBytes: Uint8Array | null = null;
@@ -699,13 +887,36 @@ export async function buildAnimatedStickerWebp(
     if (attemptKey === lastAttemptKey) continue;
     lastAttemptKey = attemptKey;
 
-    const sampledFrames = subsampleFrames(rawFrames, targetCount);
+    const sampledFrames = subsampleFramesUniform(rawFrames, targetCount);
     const encodedFrames: AnimatedWebpFrame[] = [];
 
     for (let i = 0; i < sampledFrames.length; i++) {
       const frame = sampledFrames[i]!;
-      const webpBytes = canvasToWebpBytes(frame.canvas, quality);
-      encodedFrames.push({ webpBytes, durationMs: frame.durationMs });
+      let webpBytes: Uint8Array;
+      if (contentRect && cropCanvas && cropCtx) {
+        cropCtx.clearRect(0, 0, contentRect.w, contentRect.h);
+        cropCtx.drawImage(
+          frame.canvas,
+          contentRect.x,
+          contentRect.y,
+          contentRect.w,
+          contentRect.h,
+          0,
+          0,
+          contentRect.w,
+          contentRect.h,
+        );
+        webpBytes = canvasToWebpBytes(cropCanvas, quality);
+        encodedFrames.push({
+          webpBytes,
+          durationMs: frame.durationMs,
+          x: contentRect.x,
+          y: contentRect.y,
+        });
+      } else {
+        webpBytes = canvasToWebpBytes(frame.canvas, quality);
+        encodedFrames.push({ webpBytes, durationMs: frame.durationMs });
+      }
     }
 
     const muxed = muxAnimatedWebp(

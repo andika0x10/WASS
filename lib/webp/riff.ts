@@ -13,6 +13,10 @@ export interface WebpChunk {
 export interface AnimatedWebpFrame {
   webpBytes: Uint8Array;
   durationMs: number;
+  /** Optional even X offset inside the 512x512 canvas (default 0) */
+  x?: number;
+  /** Optional even Y offset inside the 512x512 canvas (default 0) */
+  y?: number;
 }
 
 const FLAG_ANIM = 0x02;
@@ -331,11 +335,21 @@ export function muxAnimatedWebp(
       anyAlpha = true;
     }
 
-    const frameW = Math.min(canvasW, Math.max(1, info.width));
-    const frameH = Math.min(canvasH, Math.max(1, info.height));
+    // WebP ANMF Frame X / Frame Y are stored in units of 2 pixels (even offsets)
+    const rawX = Number.isFinite(frame.x) ? Math.max(0, Math.floor(frame.x!)) : 0;
+    const rawY = Number.isFinite(frame.y) ? Math.max(0, Math.floor(frame.y!)) : 0;
+    const frameX = Math.min(Math.max(0, canvasW - 2), rawX - (rawX % 2));
+    const frameY = Math.min(Math.max(0, canvasH - 2), rawY - (rawY % 2));
+    const frameW = Math.min(canvasW - frameX, Math.max(1, info.width));
+    const frameH = Math.min(canvasH - frameY, Math.max(1, info.height));
     const safeDurationMs = Number.isFinite(frame.durationMs)
       ? Math.min(MAX_U24, Math.max(10, Math.round(frame.durationMs)))
       : 100;
+
+    if (frameX > 0 || frameY > 0 || frameW < canvasW || frameH < canvasH) {
+      // Sub-rect leaves transparent background around the frame -> canvas needs alpha flag
+      anyAlpha = true;
+    }
 
     let subSize = 0;
     for (const sc of frameSubChunks) {
@@ -343,9 +357,8 @@ export function muxAnimatedWebp(
     }
 
     const anmfData = new Uint8Array(16 + subSize);
-    // frameX = 0, frameY = 0
-    writeU24LE(anmfData, 0, 0);
-    writeU24LE(anmfData, 3, 0);
+    writeU24LE(anmfData, 0, frameX / 2);
+    writeU24LE(anmfData, 3, frameY / 2);
     writeU24LE(anmfData, 6, frameW - 1);
     writeU24LE(anmfData, 9, frameH - 1);
     writeU24LE(anmfData, 12, safeDurationMs);

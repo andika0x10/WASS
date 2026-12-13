@@ -75,14 +75,14 @@ export class EditorStore {
   textLayers: TextLayer[] = [];
   selectedTextId: string | null = null;
 
-  // Timeline trim state
+  // Timeline trim state (video & audio are always 100% independent)
   animStart = 0;
   animEnd = MAX_ANIMATION_SECONDS;
   audio: DecodedAudioInfo | null = null;
   audioStart = 0;
   audioEnd = 0;
   useVideoAudio = false;
-  isTrimLinked = false;
+  audioSourceKind: 'none' | 'video' | 'file' | 'mic' = 'none';
 
   // Playback & scrubber state (in preview timeline seconds, 0..previewDuration)
   playheadSec = 0;
@@ -338,10 +338,10 @@ export class EditorStore {
     );
   }
 
-  setAnimTrim(startSec: number, endSec: number, syncLinkedAudio = true): void {
+  setAnimTrim(startSec: number, endSec: number): void {
     if (!this.visual) return;
     const maxDur = Math.max(0.5, this.visual.durationSec);
-    let s = Math.max(0, Math.min(startSec, maxDur - 0.3));
+    const s = Math.max(0, Math.min(startSec, maxDur - 0.3));
     let e = Math.max(s + 0.3, Math.min(endSec, maxDur));
     if (e - s > MAX_ANIMATION_SECONDS) {
       e = Math.min(maxDur, s + MAX_ANIMATION_SECONDS);
@@ -349,17 +349,11 @@ export class EditorStore {
     this.animStart = Number(s.toFixed(2));
     this.animEnd = Number(e.toFixed(2));
 
-    if (syncLinkedAudio && this.isTrimLinked && this.audio) {
-      const aMax = Math.max(0.2, this.audio.durationSec);
-      this.audioStart = Math.max(0, Math.min(this.animStart, aMax - 0.2));
-      this.audioEnd = Math.max(this.audioStart + 0.2, Math.min(this.animEnd, aMax));
-    }
-
     this.lastBuiltSticker = null;
     this.emit('timeline', 'canvas', 'footer');
   }
 
-  setAudioTrim(startSec: number, endSec: number, syncLinkedVideo = true): void {
+  setAudioTrim(startSec: number, endSec: number): void {
     if (!this.audio) return;
     const maxDur = Math.max(0.2, this.audio.durationSec);
     const s = Math.max(0, Math.min(startSec, maxDur - 0.2));
@@ -367,19 +361,27 @@ export class EditorStore {
     this.audioStart = Number(s.toFixed(2));
     this.audioEnd = Number(e.toFixed(2));
 
-    if (syncLinkedVideo && this.isTrimLinked && this.hasAnimatedVisual() && this.visual) {
-      const vMax = Math.max(0.5, this.visual.durationSec);
-      const vs = Math.max(0, Math.min(this.audioStart, vMax - 0.3));
-      const ve = Math.min(
-        vMax,
-        vs + MAX_ANIMATION_SECONDS,
-        Math.max(vs + 0.3, this.audioEnd),
-      );
-      this.animStart = Number(vs.toFixed(2));
-      this.animEnd = Number(ve.toFixed(2));
-      this.lastBuiltSticker = null;
-    }
+    this.emit('timeline', 'footer');
+  }
 
+  /** One-shot copy of current video trim range into audio trim without locking future edits. */
+  syncAudioTrimToVideoOnce(): void {
+    if (!this.audio || !this.hasAnimatedVisual()) return;
+    this.pushHistory();
+    const aMax = Math.max(0.2, this.audio.durationSec);
+    const s = Math.max(0, Math.min(this.animStart, aMax - 0.2));
+    const e = Math.max(s + 0.2, Math.min(this.animEnd, aMax));
+    this.audioStart = Number(s.toFixed(2));
+    this.audioEnd = Number(e.toFixed(2));
+    this.emit('timeline', 'footer');
+  }
+
+  /** One-shot reset of audio trim to the full audio duration. */
+  resetAudioTrimFull(): void {
+    if (!this.audio) return;
+    this.pushHistory();
+    this.audioStart = 0;
+    this.audioEnd = Number(Math.max(0.2, this.audio.durationSec).toFixed(2));
     this.emit('timeline', 'footer');
   }
 }

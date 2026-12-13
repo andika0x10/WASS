@@ -12,6 +12,8 @@ import {
   hitTestTextLayerBody,
   normalizeRotationDeg,
 } from '../lib/image/compositor';
+import { subsampleFramesUniform } from '../lib/image/processor';
+import { EditorStore } from '../entrypoints/whatsapp.content/ui/store';
 import {
   formatBytes,
   formatDuration,
@@ -116,6 +118,100 @@ describe('lib/webp/riff.ts', () => {
     expect(chunks.filter((c) => c.fourcc === 'ANIM').length).toBe(1);
     expect(chunks.filter((c) => c.fourcc === 'ANMF').length).toBe(2);
     expect(readWebpExif(animated)?.packName).toBe('Anim Pack');
+  });
+
+  it('encodes ANMF sub-rect offsets in 2-pixel units and sets VP8X alpha flag', () => {
+    const subFrame = makeMinimalVp8Webp(512, 288);
+    const animated = muxAnimatedWebp(
+      [
+        { webpBytes: subFrame, durationMs: 67, x: 0, y: 112 },
+        { webpBytes: subFrame, durationMs: 67, x: 0, y: 113 }, // odd y should floor to even 112
+      ],
+      512,
+      512,
+    );
+
+    const chunks = parseWebpChunks(animated);
+    // VP8X alpha flag (0x10) must be set when frames are sub-rects
+    expect(chunks[0]!.fourcc).toBe('VP8X');
+    expect(chunks[0]!.data[0]! & 0x10).toBe(0x10);
+
+    const anmf = chunks.filter((c) => c.fourcc === 'ANMF');
+    expect(anmf.length).toBe(2);
+    // Frame Y at offset 3..5 is stored divided by 2 -> 112 / 2 = 56
+    const y0 = anmf[0]!.data[3]! | (anmf[0]!.data[4]! << 8) | (anmf[0]!.data[5]! << 16);
+    const y1 = anmf[1]!.data[3]! | (anmf[1]!.data[4]! << 8) | (anmf[1]!.data[5]! << 16);
+    expect(y0).toBe(56);
+    expect(y1).toBe(56);
+  });
+});
+
+describe('lib/image/processor.ts', () => {
+  it('subsamples frames with uniform constant duration (no jitter)', () => {
+    const raw = Array.from({ length: 40 }, (_, idx) => ({
+      id: idx,
+      durationMs: 100,
+    }));
+    const sampled = subsampleFramesUniform(raw, 25);
+    expect(sampled.length).toBe(25);
+    // Total duration preserved: 40 * 100 = 4000ms -> 4000 / 25 = 160ms per frame
+    const totalMs = sampled.reduce((sum, f) => sum + f.durationMs, 0);
+    expect(totalMs).toBe(4000);
+    for (const f of sampled) {
+      expect(f.durationMs).toBe(160);
+    }
+  });
+});
+
+describe('EditorStore independent timeline trims', () => {
+  it('keeps video and audio trims completely independent when dragged', () => {
+    const store = new EditorStore();
+    store.visual = {
+      file: new File([''], 'clip.mp4', { type: 'video/mp4' }),
+      kind: 'video',
+      durationSec: 20,
+      hasVideoAudio: true,
+      previewUrl: 'blob:mock',
+    };
+    store.audio = {
+      buffer: {} as AudioBuffer,
+      durationSec: 20,
+      peaks: [0.5, 0.8],
+      originalBlob: new Blob([''], { type: 'audio/ogg' }),
+      originalMimetype: 'audio/ogg',
+    };
+    store.animStart = 0;
+    store.animEnd = 6;
+    store.audioStart = 0;
+    store.audioEnd = 20;
+
+    // Move video right -> audio must NOT move
+    store.setAnimTrim(8, 13);
+    expect(store.animStart).toBe(8);
+    expect(store.animEnd).toBe(13);
+    expect(store.audioStart).toBe(0);
+    expect(store.audioEnd).toBe(20);
+
+    // Move audio before video start and longer than 6s -> video must NOT move
+    store.setAudioTrim(1.5, 10.5);
+    expect(store.audioStart).toBe(1.5);
+    expect(store.audioEnd).toBe(10.5);
+    expect(store.animStart).toBe(8);
+    expect(store.animEnd).toBe(13);
+
+    // One-shot sync copies range once without locking subsequent video edits
+    store.syncAudioTrimToVideoOnce();
+    expect(store.audioStart).toBe(8);
+    expect(store.audioEnd).toBe(13);
+
+    store.setAnimTrim(12, 17);
+    expect(store.audioStart).toBe(8);
+    expect(store.audioEnd).toBe(13);
+
+    // Reset audio full restores 0..20
+    store.resetAudioTrimFull();
+    expect(store.audioStart).toBe(0);
+    expect(store.audioEnd).toBe(20);
   });
 });
 

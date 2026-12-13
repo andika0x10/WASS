@@ -162,7 +162,8 @@ export function muxOggOpus(
   const inputSampleRate = options.inputSampleRate ?? 48000;
   // Standard Opus 48 kHz encoder lookahead is 312 samples (6.5 ms)
   const preSkip = options.preSkip ?? 312;
-  const serial = options.serial ?? 0x57415353;
+  const serial =
+    options.serial ?? ((Math.floor(Math.random() * 0xfffffffe) + 1) >>> 0);
 
   const pages: Uint8Array[] = [];
   let pageSeq = 0;

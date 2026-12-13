@@ -87,6 +87,21 @@ async function resampleTrimmedMono48k(
   return rendered.getChannelData(0);
 }
 
+async function verifyOggOpusDecodable(oggBytes: Uint8Array): Promise<boolean> {
+  if (oggBytes.byteLength < 64) return false;
+  const ctx = new AudioContext();
+  try {
+    const copy = oggBytes.slice().buffer;
+    const decoded = await ctx.decodeAudioData(copy);
+    return decoded.duration > 0;
+  } catch (err) {
+    console.warn('[SoundSticker:audio] Ogg/Opus decode verification failed:', err);
+    return false;
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
 async function encodeOpusWithWebCodecs(
   pcm48k: Float32Array,
 ): Promise<Uint8Array | null> {
@@ -96,17 +111,38 @@ async function encodeOpusWithWebCodecs(
     .AudioData;
   if (!AudioEncoderCtor || !AudioDataCtor) return null;
 
-  try {
-    const support = await AudioEncoderCtor.isConfigSupported({
+  const preferredConfigs = [
+    {
       codec: 'opus',
       sampleRate: 48000,
       numberOfChannels: 1,
       bitrate: 48_000,
-    });
-    if (!support?.supported) return null;
-  } catch {
-    return null;
+      opus: {
+        format: 'opus',
+        frameDuration: 20_000,
+      },
+    },
+    {
+      codec: 'opus',
+      sampleRate: 48000,
+      numberOfChannels: 1,
+      bitrate: 48_000,
+    },
+  ];
+
+  let activeConfig: Record<string, unknown> | null = null;
+  for (const cfg of preferredConfigs) {
+    try {
+      const support = await AudioEncoderCtor.isConfigSupported(cfg);
+      if (support?.supported) {
+        activeConfig = cfg;
+        break;
+      }
+    } catch {
+      // Try next config variant
+    }
   }
+  if (!activeConfig) return null;
 
   try {
     const packets: OpusPacket[] = [];
@@ -133,9 +169,10 @@ async function encodeOpusWithWebCodecs(
         }
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
-        const samples = chunk.duration
-          ? Math.round((chunk.duration / 1_000_000) * 48000)
-          : 960;
+        const samples =
+          chunk.duration && chunk.duration > 0
+            ? Math.round((chunk.duration / 1_000_000) * 48000)
+            : 960;
         packets.push({ data, samples48k: samples });
       },
       error: (err: Error) => {
@@ -143,25 +180,26 @@ async function encodeOpusWithWebCodecs(
       },
     });
 
-    encoder.configure({
-      codec: 'opus',
-      sampleRate: 48000,
-      numberOfChannels: 1,
-      bitrate: 48_000,
-    });
+    encoder.configure(activeConfig);
 
-    // Feed 20 ms chunks (960 samples @ 48 kHz)
+    // Feed 20 ms chunks (960 samples @ 48 kHz) plus 1 trailing silent chunk
+    // so the Opus encoder lookahead (preSkip ~312 samples) is fully flushed.
     const chunkSamples = 960;
-    for (let offset = 0; offset < pcm48k.length; offset += chunkSamples) {
-      const slice = pcm48k.subarray(
-        offset,
-        Math.min(offset + chunkSamples, pcm48k.length),
-      );
+    const totalFeedSamples =
+      Math.ceil(pcm48k.length / chunkSamples) * chunkSamples + chunkSamples;
+
+    for (let offset = 0; offset < totalFeedSamples; offset += chunkSamples) {
       const frameBuf = new Float32Array(chunkSamples);
-      frameBuf.set(slice);
+      if (offset < pcm48k.length) {
+        const slice = pcm48k.subarray(
+          offset,
+          Math.min(offset + chunkSamples, pcm48k.length),
+        );
+        frameBuf.set(slice);
+      }
 
       const audioData = new AudioDataCtor({
-        format: 'f32',
+        format: 'f32-planar',
         sampleRate: 48000,
         numberOfFrames: chunkSamples,
         numberOfChannels: 1,
@@ -175,15 +213,132 @@ async function encodeOpusWithWebCodecs(
     await encoder.flush();
     encoder.close();
 
-    if (encodeError || packets.length === 0) return null;
-    return muxOggOpus(packets, {
+    if (encodeError || packets.length === 0) {
+      if (encodeError) {
+        console.warn('[SoundSticker:audio] WebCodecs Opus encode error:', encodeError);
+      }
+      return null;
+    }
+
+    const oggBytes = muxOggOpus(packets, {
       channels: 1,
       inputSampleRate: 48000,
       preSkip: detectedPreSkip,
       totalInputSamples: pcm48k.length,
     });
-  } catch {
+
+    const playable = await verifyOggOpusDecodable(oggBytes);
+    if (!playable) {
+      return null;
+    }
+
+    return oggBytes;
+  } catch (err) {
+    console.warn('[SoundSticker:audio] WebCodecs Opus unavailable/failed:', err);
     return null;
+  }
+}
+
+/**
+ * Fallback Ogg/Opus encoder using native MediaRecorder (supported natively in Firefox).
+ * Runs silently through a MediaStreamAudioDestinationNode without playing through speakers.
+ */
+async function encodeOggOpusWithMediaRecorder(
+  buffer: AudioBuffer,
+  startSec: number,
+  endSec: number,
+): Promise<Blob | null> {
+  if (
+    typeof MediaRecorder === 'undefined' ||
+    typeof MediaRecorder.isTypeSupported !== 'function' ||
+    !MediaRecorder.isTypeSupported('audio/ogg; codecs=opus')
+  ) {
+    return null;
+  }
+
+  const safeStart = Math.max(0, Math.min(startSec, buffer.duration));
+  const safeEnd = Math.max(
+    safeStart + 0.1,
+    Math.min(endSec, buffer.duration),
+  );
+  const targetDuration = safeEnd - safeStart;
+
+  // Guard against overly long realtime fallback recordings
+  if (targetDuration > 60) return null;
+
+  const ctx = new AudioContext();
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    const dest = ctx.createMediaStreamDestination();
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(dest);
+
+    const chunks: Blob[] = [];
+    const recorder = new MediaRecorder(dest.stream, {
+      mimeType: 'audio/ogg; codecs=opus',
+      audioBitsPerSecond: 48_000,
+    });
+
+    const resultBlob = await new Promise<Blob | null>((resolve) => {
+      let settled = false;
+      const finish = (blob: Blob | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(safetyTimer);
+        resolve(blob);
+      };
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        if (chunks.length === 0) {
+          finish(null);
+          return;
+        }
+        finish(new Blob(chunks, { type: 'audio/ogg; codecs=opus' }));
+      };
+      recorder.onerror = () => finish(null);
+
+      src.onended = () => {
+        window.setTimeout(() => {
+          try {
+            if (recorder.state !== 'inactive') recorder.stop();
+          } catch {
+            finish(null);
+          }
+        }, 80);
+      };
+
+      const safetyTimer = window.setTimeout(() => {
+        try {
+          src.stop();
+        } catch {
+          // ignore
+        }
+        try {
+          if (recorder.state !== 'inactive') recorder.stop();
+        } catch {
+          finish(null);
+        }
+      }, Math.ceil(targetDuration * 1000) + 2500);
+
+      recorder.start();
+      src.start(0, safeStart, targetDuration);
+    });
+
+    if (resultBlob && (await isOggOpusBlob(resultBlob))) {
+      return resultBlob;
+    }
+    return null;
+  } catch (err) {
+    console.warn('[SoundSticker:audio] MediaRecorder Ogg/Opus fallback failed:', err);
+    return null;
+  } finally {
+    await ctx.close().catch(() => {});
   }
 }
 
@@ -274,15 +429,39 @@ export async function prepareStickerAudio(
     };
   }
 
-  // Fallback: if untrimmed MP3/M4A/OGG, preserve original; otherwise WAV
-  if (isUntrimmed && decoded.originalMimetype.startsWith('audio/')) {
+  // Fallback #2 (ideal for Firefox): native MediaRecorder Ogg/Opus encoding
+  const recordedOgg = await encodeOggOpusWithMediaRecorder(
+    decoded.buffer,
+    startSec,
+    endSec,
+  );
+  if (recordedOgg) {
     return {
-      blob: decoded.originalBlob,
-      mimetype: decoded.originalMimetype,
-      durationSec: decoded.durationSec,
+      blob: recordedOgg,
+      mimetype: 'audio/ogg; codecs=opus',
+      durationSec,
     };
   }
 
+  // Fallback #3: if untrimmed and in a WhatsApp-friendly audio container (MP3/M4A/AAC), preserve original
+  const origMime = decoded.originalMimetype.toLowerCase();
+  if (
+    isUntrimmed &&
+    (origMime.includes('audio/mpeg') ||
+      origMime.includes('audio/mp4') ||
+      origMime.includes('audio/aac') ||
+      origMime.includes('audio/m4a'))
+  ) {
+    return {
+      blob: decoded.originalBlob,
+      mimetype: decoded.originalMimetype,
+      durationSec: Math.max(0.1, decoded.durationSec),
+    };
+  }
+
+  console.warn(
+    '[SoundSticker:audio] Falling back to WAV — Ogg/Opus encoding was unavailable.',
+  );
   return {
     blob: encodeWavFallback(pcm48k, 48000),
     mimetype: 'audio/wav',

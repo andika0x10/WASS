@@ -24,7 +24,7 @@ export class TimelineView {
   readonly el: HTMLDivElement;
   private playBtn!: HTMLButtonElement;
   private timeReadout!: HTMLSpanElement;
-  private linkBtn!: HTMLButtonElement;
+  private transportHintEl!: HTMLSpanElement;
   private tracksWrap!: HTMLDivElement;
 
   private videoTrackEl: HTMLDivElement | null = null;
@@ -96,20 +96,25 @@ export class TimelineView {
 
     left.append(this.playBtn, this.timeReadout);
 
-    this.linkBtn = document.createElement('button');
-    this.linkBtn.type = 'button';
-    this.linkBtn.className = 'ssm-chip-btn';
-    this.linkBtn.title = 'Sinkronkan trim video & suara';
-    this.linkBtn.onclick = () => {
-      this.store.isTrimLinked = !this.store.isTrimLinked;
-      if (this.store.isTrimLinked && this.store.hasAnimatedVisual() && this.store.audio) {
-        this.store.setAnimTrim(this.store.animStart, this.store.animEnd, true);
-      }
-      this.syncPlaybackUI();
-    };
+    this.transportHintEl = document.createElement('span');
+    this.transportHintEl.className = 'ssm-transport-hint';
+    this.transportHintEl.textContent = 'Potongan video & suara independen';
 
-    bar.append(left, this.linkBtn);
+    bar.append(left, this.transportHintEl);
     return bar;
+  }
+
+  private buildMiniRuler(totalDurSec: number): HTMLDivElement {
+    const ruler = document.createElement('div');
+    ruler.className = 'ssm-track-ruler';
+    const mid = totalDurSec / 2;
+    const marks = [0, mid, totalDurSec];
+    for (const m of marks) {
+      const sp = document.createElement('span');
+      sp.textContent = `${m.toFixed(1)}d`;
+      ruler.appendChild(sp);
+    }
+    return ruler;
   }
 
   private rebuildTracks(): void {
@@ -140,7 +145,7 @@ export class TimelineView {
 
   private buildVisualTrackRow(): HTMLDivElement {
     const row = document.createElement('div');
-    row.className = 'ssm-track-row';
+    row.className = 'ssm-track-card is-video';
 
     const head = document.createElement('div');
     head.className = 'ssm-track-head';
@@ -149,7 +154,7 @@ export class TimelineView {
     title.append(
       icons.film(12),
       document.createTextNode(
-        this.store.hasAnimatedVisual() ? 'Video / Animasi' : 'Visual',
+        this.store.hasAnimatedVisual() ? 'Klip Video / Animasi' : 'Visual',
       ),
     );
     const meta = document.createElement('span');
@@ -218,18 +223,36 @@ export class TimelineView {
     }
 
     row.append(head, lane);
+    if (this.store.hasAnimatedVisual() && this.store.visual) {
+      row.appendChild(
+        this.buildMiniRuler(Math.max(0.5, this.store.visual.durationSec)),
+      );
+    }
     return row;
   }
 
   private buildAudioTrackRow(): HTMLDivElement {
     const row = document.createElement('div');
-    row.className = 'ssm-track-row';
+    row.className = 'ssm-track-card is-audio';
 
     const head = document.createElement('div');
     head.className = 'ssm-track-head';
     const title = document.createElement('span');
     title.className = 'ssm-track-title';
-    title.append(icons.volume(12), document.createTextNode('Suara'));
+    title.append(icons.volume(12), document.createTextNode('Klip Suara'));
+
+    if (this.store.audio) {
+      const srcBadge = document.createElement('span');
+      srcBadge.className = 'ssm-track-source-badge';
+      srcBadge.textContent =
+        this.store.audioSourceKind === 'video'
+          ? 'Dari video'
+          : this.store.audioSourceKind === 'mic'
+            ? 'Rekaman'
+            : 'File audio';
+      title.appendChild(srcBadge);
+    }
+
     const meta = document.createElement('span');
     meta.className = 'ssm-meta-text';
     this.audioMetaEl = meta;
@@ -317,12 +340,41 @@ export class TimelineView {
     });
 
     row.append(head, lane);
+
+    // Mini ruler + optional one-shot quick actions (no locking!)
+    const foot = document.createElement('div');
+    foot.className = 'ssm-track-subbar';
+
+    const ruler = this.buildMiniRuler(Math.max(0.2, this.store.audio.durationSec));
+    const quickActions = document.createElement('div');
+    quickActions.className = 'ssm-track-quick-actions';
+
+    const fullBtn = document.createElement('button');
+    fullBtn.type = 'button';
+    fullBtn.className = 'ssm-mini-action';
+    fullBtn.title = 'Pilih seluruh durasi suara (0 sampai akhir)';
+    fullBtn.textContent = 'Penuh';
+    fullBtn.onclick = () => this.store.resetAudioTrimFull();
+    quickActions.appendChild(fullBtn);
+
+    if (this.store.useVideoAudio && this.store.hasAnimatedVisual()) {
+      const syncOnceBtn = document.createElement('button');
+      syncOnceBtn.type = 'button';
+      syncOnceBtn.className = 'ssm-mini-action';
+      syncOnceBtn.title = 'Salin rentang waktu video sekali (tanpa mengunci)';
+      syncOnceBtn.textContent = 'Samakan Video';
+      syncOnceBtn.onclick = () => this.store.syncAudioTrimToVideoOnce();
+      quickActions.appendChild(syncOnceBtn);
+    }
+
+    foot.append(ruler, quickActions);
+    row.appendChild(foot);
     return row;
   }
 
   private buildTrimRangeBox(track: 'video' | 'audio'): HTMLDivElement {
     const box = document.createElement('div');
-    box.className = 'ssm-trim-box';
+    box.className = `ssm-trim-box${track === 'audio' ? ' is-audio' : ''}`;
 
     const leftHandle = document.createElement('div');
     leftHandle.className = 'ssm-trim-handle is-left';
@@ -415,7 +467,7 @@ export class TimelineView {
         this.playback.scrubVisualSourceTime(s);
       }
 
-      this.store.setAnimTrim(s, end, true);
+      this.store.setAnimTrim(s, end);
     } else {
       const minLen = 0.2;
       let s = this.drag.origStart;
@@ -431,7 +483,7 @@ export class TimelineView {
         end = s + span;
       }
 
-      this.store.setAudioTrim(s, end, true);
+      this.store.setAudioTrim(s, end);
     }
   }
 
@@ -470,7 +522,7 @@ export class TimelineView {
       if (this.audioMaskRight) this.audioMaskRight.style.width = `${Math.max(0, 100 - endPct)}%`;
       if (this.audioMetaEl) {
         const len = Math.max(0, this.store.audioEnd - this.store.audioStart);
-        this.audioMetaEl.textContent = `${formatDuration(this.store.audioStart)}–${formatDuration(this.store.audioEnd)} (${len.toFixed(1)}d)`;
+        this.audioMetaEl.textContent = `${this.store.audioStart.toFixed(1)}d–${this.store.audioEnd.toFixed(1)}d (${len.toFixed(1)}d / ${dur.toFixed(1)}d)`;
       }
     } else if (this.audioMetaEl) {
       this.audioMetaEl.textContent = 'Belum ada suara';
@@ -490,14 +542,12 @@ export class TimelineView {
       ? `${this.store.playheadSec.toFixed(1)}d / ${total.toFixed(1)}d`
       : '0.0d / 0.0d';
 
-    const showLink = Boolean(this.store.hasAnimatedVisual() && this.store.audio);
-    this.linkBtn.style.display = showLink ? 'inline-flex' : 'none';
-    this.linkBtn.classList.toggle('is-active', this.store.isTrimLinked);
-    this.linkBtn.innerHTML = '';
-    this.linkBtn.append(
-      this.store.isTrimLinked ? icons.link(12) : icons.unlink(12),
-      document.createTextNode(this.store.isTrimLinked ? 'Link' : 'Bebas'),
-    );
+    if (this.store.hasAnimatedVisual() && this.store.audio) {
+      this.transportHintEl.textContent = 'Video & suara bebas diatur terpisah';
+      this.transportHintEl.style.display = '';
+    } else {
+      this.transportHintEl.style.display = 'none';
+    }
 
     // Move playhead needles smoothly
     if (this.videoPlayheadEl && this.store.hasAnimatedVisual() && this.store.visual) {

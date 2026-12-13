@@ -494,7 +494,8 @@ export class InspectorView {
       row.className = 'ssm-insp-row';
       const meta = document.createElement('span');
       meta.className = 'ssm-insp-hint';
-      meta.textContent = `Potongan suara: ${formatDuration(this.store.audioEnd - this.store.audioStart)} · Geser handle di Timeline bawah`;
+      const durLen = Math.max(0, this.store.audioEnd - this.store.audioStart);
+      meta.textContent = `Potongan suara: ${this.store.audioStart.toFixed(1)}d–${this.store.audioEnd.toFixed(1)}d (${durLen.toFixed(1)}d) · Bebas atur di Timeline bawah`;
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'ssm-chip-btn ssm-chip-danger';

@@ -68,39 +68,44 @@ async function extractVideoFilmstrip(
   video.preload = 'auto';
   video.src = url;
 
-  await new Promise<void>((resolve, reject) => {
-    if (video.readyState >= 2) {
-      resolve();
-      return;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (video.readyState >= 2) {
+        resolve();
+        return;
+      }
+      video.onloadeddata = () => resolve();
+      video.onerror = () => reject(new Error('Gagal memuat video filmstrip.'));
+    });
+
+    if (signal?.aborted) return { thumbnails: [] };
+
+    const dur = Math.max(0.1, Number.isFinite(video.duration) ? video.duration : durationSec);
+    const canvas = document.createElement('canvas');
+    canvas.width = THUMB_SIZE;
+    canvas.height = THUMB_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { thumbnails: [] };
+
+    const thumbnails: string[] = [];
+    const safeCount = Math.max(2, Math.min(16, count));
+
+    for (let i = 0; i < safeCount; i++) {
+      if (signal?.aborted) break;
+      const t = Math.min(dur - 0.02, (i / safeCount) * dur);
+      await seekVideo(video, Math.max(0, t));
+      if (signal?.aborted) break;
+      ctx.clearRect(0, 0, THUMB_SIZE, THUMB_SIZE);
+      drawCoverThumb(ctx, video, video.videoWidth || THUMB_SIZE, video.videoHeight || THUMB_SIZE);
+      thumbnails.push(canvas.toDataURL('image/jpeg', 0.65));
     }
-    video.onloadeddata = () => resolve();
-    video.onerror = () => reject(new Error('Gagal memuat video filmstrip.'));
-  });
 
-  if (signal?.aborted) return { thumbnails: [] };
-
-  const dur = Math.max(0.1, Number.isFinite(video.duration) ? video.duration : durationSec);
-  const canvas = document.createElement('canvas');
-  canvas.width = THUMB_SIZE;
-  canvas.height = THUMB_SIZE;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return { thumbnails: [] };
-
-  const thumbnails: string[] = [];
-  const safeCount = Math.max(2, Math.min(16, count));
-
-  for (let i = 0; i < safeCount; i++) {
-    if (signal?.aborted) break;
-    const t = Math.min(dur - 0.02, (i / safeCount) * dur);
-    await seekVideo(video, Math.max(0, t));
-    if (signal?.aborted) break;
-    ctx.clearRect(0, 0, THUMB_SIZE, THUMB_SIZE);
-    drawCoverThumb(ctx, video, video.videoWidth || THUMB_SIZE, video.videoHeight || THUMB_SIZE);
-    thumbnails.push(canvas.toDataURL('image/jpeg', 0.65));
+    return { thumbnails };
+  } finally {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
   }
-
-  video.src = '';
-  return { thumbnails };
 }
 
 async function extractAnimatedImageFilmstrip(

@@ -226,8 +226,18 @@ async function uploadAudioBlob(
   }
 
   const mediaObject = mediaStorage.getOrCreateMediaObject(mediaData.filehash);
+  if (mediaData.type && mediaData.type !== 'audio' && mediaData.type !== 'ptt') {
+    console.warn(
+      '[SoundSticker:bridge] prepRawMedia classified audio as',
+      mediaData.type,
+      'for mimetype',
+      mimetype,
+      '— forcing audio mediaType for HKDF encryption.',
+    );
+  }
+  // Always encrypt stickerAudio using WhatsApp Audio Keys ('audio'), never 'document'
   const mediaType = mmsMediaTypes.msgToMediaType({
-    type: mediaData.type,
+    type: 'audio',
     isGif: false,
     isNewsletter: false,
   });
@@ -235,7 +245,7 @@ async function uploadAudioBlob(
   if (!(mediaData.mediaBlob instanceof (OpaqueData as any))) {
     mediaData.mediaBlob = await OpaqueData.createFromData(
       mediaData.mediaBlob,
-      mediaData.mediaBlob.type,
+      mediaData.mediaBlob.type || mimetype,
     );
   }
 
@@ -244,7 +254,7 @@ async function uploadAudioBlob(
   mediaData.mediaBlob.autorelease();
 
   const shouldCache = mediaDataUtils.shouldUseMediaCache(
-    mmsMediaTypes.castToV4(mediaObject.type),
+    mmsMediaTypes.castToV4(mediaType),
   );
   if (shouldCache && mediaData.mediaBlob instanceof (OpaqueData as any)) {
     mediaBlobCache.InMemoryMediaBlobCache.put(
@@ -253,8 +263,10 @@ async function uploadAudioBlob(
     );
   }
 
+  const effectiveMimetype = mimetype || mediaData.mimetype || 'audio/ogg; codecs=opus';
+
   const uploaded = await mmsV4Upload.uploadMedia({
-    mimetype: mediaData.mimetype,
+    mimetype: effectiveMimetype,
     mediaObject,
     mediaType,
   });
@@ -267,12 +279,13 @@ async function uploadAudioBlob(
   return {
     directPath: entry.directPath,
     deprecatedMms3Url:
-      entry.deprecatedMms3Url || entry.clientUrl || entry.mmsUrl,
+      entry.deprecatedMms3Url || entry.mmsUrl || entry.clientUrl,
     mediaKey: entry.mediaKey,
     mediaKeyTimestamp: entry.mediaKeyTimestamp,
     filehash: mediaObject.filehash,
     encFilehash: entry.encFilehash,
     size: mediaObject.size ?? audioBlob.size,
+    mimetype: effectiveMimetype,
   };
 }
 
@@ -350,7 +363,7 @@ async function sendSoundSticker(
       filehash: audioMedia.filehash,
       encFilehash: audioMedia.encFilehash,
       size: audioMedia.size,
-      mimetype: params.audioMimetype,
+      mimetype: audioMedia.mimetype || params.audioMimetype,
       duration:
         params.audioDuration !== undefined
           ? Math.max(1, Math.round(params.audioDuration))
